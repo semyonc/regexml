@@ -1,3 +1,7 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+use crate::dfa;
 #[cfg(test)]
 use crate::operation::Operation;
 use crate::position_sets;
@@ -18,6 +22,15 @@ pub struct Regex {
     // whether `is_match` and `is_full_match` may be answered from sets of
     // positions (`position_sets::supports`)
     answer_from_positions: bool,
+    // whether `dfa` can attempt to compile this program on first use
+    dfa_eligible: bool,
+    // Defer DFA compilation across the first short call when `position_sets`
+    // can answer cheaply, so one-shot compile+match does not pay DFA build cost.
+    full_dfa_warm: AtomicBool,
+    search_dfa_warm: AtomicBool,
+    // lazily compiled DFAs for `is_full_match` and `is_match`
+    full_dfa: OnceLock<Option<Box<dfa::Dfa>>>,
+    search_dfa: OnceLock<Option<Box<dfa::SearchDfa>>>,
 }
 
 impl Regex {
@@ -26,14 +39,29 @@ impl Regex {
         let pattern = re.chars().collect();
         let re_compiler = ReCompiler::new(pattern, re_flags);
         let re_program = re_compiler.compile()?;
-        // we need to check if the regex matches the empty string
-        let mut matcher = ReMatcher::new_for_answer(&re_program, "");
-        let matches_empty_string = matcher.is_match();
         let answer_from_positions = position_sets::supports(&re_program);
+        let dfa_eligible = dfa::is_eligible(&re_program);
+        // we need to check if the regex matches the empty string
+        let matches_empty_string = if re_program.minimum_length > 0 {
+            false
+        } else if answer_from_positions {
+            position_sets::is_match(&re_program, "").unwrap_or_else(|| {
+                let mut matcher = ReMatcher::new_for_answer(&re_program, "");
+                matcher.is_match()
+            })
+        } else {
+            let mut matcher = ReMatcher::new_for_answer(&re_program, "");
+            matcher.is_match()
+        };
         Ok(Self {
             re_program,
             matches_empty_string,
             answer_from_positions,
+            dfa_eligible,
+            full_dfa_warm: AtomicBool::new(false),
+            search_dfa_warm: AtomicBool::new(false),
+            full_dfa: OnceLock::new(),
+            search_dfa: OnceLock::new(),
         })
     }
 
@@ -109,8 +137,63 @@ impl Regex {
         Self::new(re, flags, Language::Xsd)
     }
 
+    #[inline]
+    fn full_dfa(&self, haystack: &str) -> Option<&dfa::Dfa> {
+        if let Some(cached) = self.full_dfa.get() {
+            return cached.as_deref();
+        }
+        self.init_full_dfa(haystack)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_full_dfa(&self, haystack: &str) -> Option<&dfa::Dfa> {
+        if self.answer_from_positions
+            && is_short_for_position_sets(haystack)
+            && !self.full_dfa_warm.swap(true, Ordering::Relaxed)
+        {
+            return None;
+        }
+        self.full_dfa
+            .get_or_init(|| dfa::compile_full(&self.re_program).map(Box::new))
+            .as_deref()
+    }
+
+    #[inline]
+    fn search_dfa(&self, haystack: &str) -> Option<&dfa::SearchDfa> {
+        if let Some(cached) = self.search_dfa.get() {
+            return cached.as_deref();
+        }
+        self.init_search_dfa(haystack)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_search_dfa(&self, haystack: &str) -> Option<&dfa::SearchDfa> {
+        if self.answer_from_positions
+            && is_short_for_position_sets(haystack)
+            && !self.search_dfa_warm.swap(true, Ordering::Relaxed)
+        {
+            return None;
+        }
+        self.search_dfa
+            .get_or_init(|| dfa::compile_search(&self.re_program).map(Box::new))
+            .as_deref()
+    }
+
     /// Returns `true` if the argument matches this regular expression.
     pub fn is_match(&self, haystack: &str) -> bool {
+        if haystack.is_empty() {
+            return self.matches_empty_string;
+        }
+        if haystack.len() < self.re_program.minimum_length {
+            return false;
+        }
+        if self.dfa_eligible {
+            if let Some(dfa) = self.search_dfa(haystack) {
+                return dfa.is_match(haystack);
+            }
+        }
         if self.answer_from_positions {
             if let Some(answer) = position_sets::is_match(&self.re_program, haystack) {
                 return answer;
@@ -145,6 +228,17 @@ impl Regex {
     /// assert!(Regex::xsd("^a$", "").unwrap().is_full_match("^a$"));
     /// ```
     pub fn is_full_match(&self, haystack: &str) -> bool {
+        if haystack.is_empty() {
+            return self.matches_empty_string;
+        }
+        if haystack.len() < self.re_program.minimum_length {
+            return false;
+        }
+        if self.dfa_eligible {
+            if let Some(dfa) = self.full_dfa(haystack) {
+                return dfa.is_full_match(haystack);
+            }
+        }
         if self.answer_from_positions {
             if let Some(answer) = position_sets::is_full_match(&self.re_program, haystack) {
                 return answer;
@@ -221,6 +315,19 @@ impl Regex {
     // actually used. - it seems vastly complicated.
 }
 
+/// Whether `haystack` has at most `position_sets::MAX_CHARS` characters so the
+/// first cold call can be answered by `position_sets` without building a DFA.
+fn is_short_for_position_sets(haystack: &str) -> bool {
+    let len = haystack.len();
+    if len <= position_sets::MAX_CHARS {
+        true
+    } else if len > 4 * position_sets::MAX_CHARS {
+        false
+    } else {
+        haystack.chars().count() <= position_sets::MAX_CHARS
+    }
+}
+
 #[derive(Debug)]
 pub struct TokenIter<'a> {
     matcher: ReMatcher<'a>,
@@ -244,6 +351,93 @@ impl Iterator for TokenIter<'_> {
             }
         } else {
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Regex;
+
+    #[test]
+    fn printing_a_regex_does_not_print_the_tables_of_its_automata() {
+        // `\w` has hundreds of runs of non-ASCII characters, and the automaton
+        // of `[a-z]{1,200}` two hundred states.
+        for pattern in [r"\w+", "[a-z]{1,200}"] {
+            let re = Regex::xsd(pattern, "").unwrap();
+            let before = format!("{re:?}");
+            let long = "a".repeat(150);
+            assert!(re.is_full_match(&long));
+            assert!(re.is_match(&long));
+            assert!(matches!(re.full_dfa.get(), Some(Some(_))), "{pattern}");
+            assert!(matches!(re.search_dfa.get(), Some(Some(_))), "{pattern}");
+            let after = format!("{re:?}");
+            assert!(after.contains("Dfa {"), "{pattern}: {after}");
+            assert!(
+                after.len() < before.len() + 1000,
+                "{pattern}: {} characters before the automata were built, {} after",
+                before.len(),
+                after.len()
+            );
+        }
+    }
+
+    #[test]
+    fn trivial_and_first_short_matches_do_not_compile_dfa_eagerly() {
+        // Empty input and inputs shorter than `minimum_length` never trigger DFA compilation.
+        let re = Regex::xsd("[ab]{1,255}", "").unwrap();
+        assert!(!re.is_full_match(""));
+        assert!(!re.is_match(""));
+        assert!(re.full_dfa.get().is_none());
+        assert!(re.search_dfa.get().is_none());
+
+        // First short match defers to `position_sets`; second compiles and uses the DFA.
+        assert!(re.is_full_match("b"));
+        assert!(re.full_dfa.get().is_none());
+        assert!(re.is_full_match("ab"));
+        assert!(re.full_dfa.get().is_some());
+
+        assert!(re.is_match("b"));
+        assert!(re.search_dfa.get().is_none());
+        assert!(re.is_match("ab"));
+        assert!(re.search_dfa.get().is_some());
+
+        // Inputs below `minimum_length` never compile even on exponential patterns.
+        let exp = Regex::xsd("[ab]*a[ab]{12}", "").unwrap();
+        assert!(!exp.is_full_match("b"));
+        assert!(!exp.is_match("b"));
+        assert!(exp.full_dfa.get().is_none());
+        assert!(exp.search_dfa.get().is_none());
+
+        // Long inputs (> 127 bytes) compile the DFA immediately on the first call.
+        let long_re = Regex::xsd("[ab]{1,255}", "").unwrap();
+        let long = "a".repeat(160);
+        assert!(long_re.is_full_match(&long));
+        assert!(long_re.full_dfa.get().is_some());
+
+        // Multi-byte UTF-8 inputs of <= 127 characters (> 127 bytes) also defer
+        // on the first call, while 128 characters compiles immediately.
+        let u64_re = Regex::xsd("[é]{1,255}", "").unwrap();
+        assert!(u64_re.is_full_match(&"é".repeat(64)));
+        assert!(u64_re.full_dfa.get().is_none());
+
+        let u127_re = Regex::xsd("[é]{1,255}", "").unwrap();
+        assert!(u127_re.is_full_match(&"é".repeat(127)));
+        assert!(u127_re.full_dfa.get().is_none());
+        assert!(u127_re.is_full_match(&"é".repeat(127)));
+        assert!(u127_re.full_dfa.get().is_some());
+
+        let u128_re = Regex::xsd("[é]{1,255}", "").unwrap();
+        assert!(u128_re.is_full_match(&"é".repeat(128)));
+        assert!(u128_re.full_dfa.get().is_some());
+
+        // Empty-matching patterns answer `""` from `matches_empty_string` without DFA build.
+        for pat in ["", "a*", "^$"] {
+            let r = Regex::xpath(pat, "").unwrap();
+            assert!(r.is_full_match(""));
+            assert!(r.is_match(""));
+            assert!(r.full_dfa.get().is_none());
+            assert!(r.search_dfa.get().is_none());
         }
     }
 }

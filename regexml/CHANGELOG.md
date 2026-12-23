@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The public API is unchanged: no item is added or removed, and every operation answers as in 0.4.0. `is_match` and
+`is_full_match` are faster, on haystacks of any length.
+
+### Performance
+
+- **`is_match` and `is_full_match` run a table-driven automaton.** 0.4.0 answered them from sets of positions for
+  haystacks of up to 127 characters and with the backtracking matcher beyond. For an expression that has no
+  back-reference, whose `^` and `$` (XPath dialects, without the `m` flag) stand only at its two ends, and which has
+  at most 255 character positions once its counted repetitions are written out (`[0-9]{44}` has 44), a deterministic
+  automaton is now built from those positions. The characters are sorted into classes that no part of the
+  expression tells apart, one table for the 128 ASCII characters and a list of ranges for the others, and a state
+  is a set of positions. A call then takes two table lookups per byte of an ASCII haystack, and per character from
+  the first character beyond ASCII on; it does not allocate and does not backtrack, so its time grows with the
+  length of the haystack alone, whatever the expression. `is_full_match` stops where no match is possible any more.
+  `is_match` keeps the start of the expression in every state, stops at the first match, and passes over sixteen
+  bytes at a time where none of them can begin a match. With the `i` flag an expression that has literal
+  characters outside its character classes does not qualify. An expression that does not qualify is answered as in
+  0.4.0.
+
+  The automaton is built when a `Regex` is used for the second time, or at once for a haystack of more than 127
+  characters, and separately for `is_full_match` and for `is_match`: a `Regex` that is made and used once costs what
+  it did. It is limited to 1,024 states and 32,768 table entries (64 KB); an expression that needs more is answered
+  as in 0.4.0 after one attempt, which took 0.05 to 0.3 ms in the cases measured. Over 20 expressions from schemas
+  and from XPath use, compiling one takes 6.3 µs on average and building its two automata 2.8 µs more: a `Regex`
+  that is made, asked both questions twice and dropped costs 28 % more than in 0.4.0, and from about the sixth time
+  on it costs less. A `Regex` grows from 264 to 336 bytes; its two automata take 0.7 to 1.1 KB for a simple
+  `pattern` facet, 7 KB for the NF-e date and time pattern, and 27 KB for `\w+`, whose classes list the ranges of
+  Unicode. Printing a `Regex` with `{:?}` shows the size of an automaton, not its tables.
+
+  Optimized build, per call. On the 21 values of `pattern` facets of the Brazilian NF-e schema that the 0.4.0 entry
+  below measures, `is_full_match` takes 108 → 5.7 ns on average: `[0-9]{44}` on a 44-digit access key 194 → 31 ns,
+  the `TDateTimeUTC` pattern 503 → 11 ns. Lists of words or numbers: `(\w+\s?)+` on 126 characters of one-letter
+  words 6.4 µs → 37 ns, `((\+|-)?\d+(\.\d+)?\s*)+` on 115 characters of numbers 6.1 → 0.11 µs. Beyond 127
+  characters, where 0.4.0 backtracks: the first of the two on 2,000 characters 203 → 0.41 µs, and on 200 characters
+  that end with a character it does not match 41 µs → 45 ns; the second on 2,000 characters 278 → 2.5 µs. `is_match`
+  over 10,000 characters of English text that hold no match: `needle` 10.7 → 3.8 µs, `[0-9]{3}-[0-9]{4}` 1.26 ms →
+  2.8 µs, `\d+` 128 → 2.8 µs; `\d+` over 10,000 Cyrillic characters, which are decoded one by one, 131 → 57 µs.
+  Validating a 762 KB NF-e document against that schema with version 0.4.0 of the `xsd-schema` crate (streaming)
+  takes 31.8 → 28.5 ms.
+
+- **The compiler sees more often that a repetition has nothing to give back.** Whether a repeated character or
+  class shares a character with what follows it was decided by listing the characters of one of the two classes, up
+  to a hundred of them; a class with more, such as `\d` or `[^b]`, left the question open, and the repetition was
+  compiled to backtrack. A class now keeps a 128-bit index of the ASCII characters it holds: two classes with an
+  ASCII character in common overlap, two classes of which one is all ASCII are disjoint when their indexes are, and
+  only the remaining pairs are listed. `c{1,255}\p{N}`, `b*[^b]` and `a?\d` are now compiled as repetitions that
+  take all they can and are not entered again. This reaches `replace_all`, `tokenize` and `analyze` as well as the
+  two answers. The index also answers whether a class holds an ASCII character, which the matcher asks for every
+  character of a haystack.
+
+Both changes are checked against 0.4.0 as published. For 132,000 generated expressions in the three dialects, of
+which 129,029 compile and 8,935 compile to another program than in 0.4.0, and haystacks made from each expression
+(matches, near misses, a match far inside other text, more than 127 characters): 13.5 million answers of
+`is_full_match` and `is_match`, each question asked three times so that the answers before and after an automaton
+is built are both compared, and 4.5 million results of `replace_all`, `tokenize` and `analyze`: no difference.
+Where the `regex` crate reads an expression the same way, 2.9 million answers were compared with it as well. A
+test in the crate, not run by default, compares the automata with the matcher on 794,320 more pairs.
+
 ## 0.4.0 — `regexml-fork`, unreleased
 
 The public API is unchanged from 0.3.0: no item is added or removed. This is 0.4.0 and not 0.3.1 because the minimum
