@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.4.1 — `regexml-fork`, unreleased
+
 The public API is unchanged: no item is added or removed, and every operation answers as in 0.4.0. `is_match` and
 `is_full_match` are faster, on haystacks of any length.
 
